@@ -1,20 +1,5 @@
-from fastapi import FastAPI
-from backend.config import settings
-from backend.database import engine, Base
-from backend.routers import interviews
+"""Backwards-compatible ASGI entrypoint (`uvicorn backend.app:app`)."""
 
-Base.metadata.create_all(bind=engine)
+from backend.main import app, create_app
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version=settings.VERSION
-)
-
-app.include_router(interviews.router)
-
-@app.get("/")
-def home():
-    return {
-        "message": "Project Altron",
-        "version": settings.VERSION
-    }
+__all__ = ["app", "create_app"]

@@ -1,4 +1,4 @@
-# Backend (use the venv: pip install -r requirements.txt)
+# Backend runtime dependencies (use venv: pip install -r requirements.txt)
 fastapi
 uvicorn
 sqlalchemy
@@ -6,10 +6,11 @@ psycopg2-binary
 python-multipart
 python-dotenv
 pydantic
+pydantic-settings
 pymupdf
 python-docx
-langchain-text-splitters
 sentence-transformers
 chromadb
 google-genai
+boto3>=1.35.0
 protobuf>=6.33.5

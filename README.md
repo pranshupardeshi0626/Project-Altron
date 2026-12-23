@@ -1,322 +1,195 @@
 <div align="center">
 
+# Adaptive AI Interview Platform
 
+### Powered by **Altron** — Your Adaptive AI Interviewer & Evaluator
 
-\# Project Altron
+**Upload a job description. Let Altron run a role-specific interview that adapts to every answer.**
 
-
-
-\### Adaptive AI Interview Intelligence Platform
-
-
-
-\*\*Upload a job description. Get a role-specific AI interviewer that adapts to every answer.\*\*
-
-
-
-!\[Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python\&logoColor=white)
-
-!\[FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi\&logoColor=white)
-
-!\[PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql\&logoColor=white)
-
-!\[ChromaDB](https://img.shields.io/badge/ChromaDB-RAG-FF6F00)
-
-!\[Gemini](https://img.shields.io/badge/Google%20Gemini-4285F4?logo=google\&logoColor=white)
-
-!\[Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit\&logoColor=white)
-
-
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+![ChromaDB](https://img.shields.io/badge/ChromaDB-RAG-FF6F00)
+![Gemini](https://img.shields.io/badge/Google%20Gemini-4285F4?logo=google&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit&logoColor=white)
 
 </div>
 
+---
 
+## Why this exists
 
-\---
+Technical interviews are slow to prepare, inconsistent between interviewers, and hard to scale. Most "AI interview" tools are generic chatbots.
 
+The Adaptive AI Interview Platform reads **your** job description and syllabus, builds an isolated RAG knowledge base per interview, and lets **Altron** conduct an interview that **adapts difficulty in real time** based on candidate performance. Afterward, it produces both a candidate performance report and an interview quality report.
 
+## Features
 
-\## Why this exists
-
-
-
-Technical interviews are slow to prepare, inconsistent between interviewers, and hard to scale. Most "AI interview" tools are just chatbots that ask generic questions.
-
-
-
-Project Altron works differently. It reads \*\*your\*\* job description and syllabus, builds a private knowledge base for that role, and runs an interview that \*\*changes difficulty in real time\*\* based on how well the candidate answers. Afterwards it produces a candidate report and a report on the quality of the interview itself.
-
-
-
-<!--
-
-Add a demo GIF here once you have one. A short screen recording of a full interview is the single best way to attract stars:
-
-!\[Demo](docs/demo.gif)
-
-\-->
-
-
-
-\## Features
-
-
-
-| | |
-
+| Feature | Description |
 |---|---|
+| **Role-specific questions** | Altron generates questions grounded in your JD and syllabus via RAG instead of generic prompts. |
+| **Adaptive difficulty** | Strong answers (`>= 80`) prompt Altron to raise difficulty; weak answers (`< 50`) lower it. |
+| **Structured evaluation** | Altron scores each answer (`0-100`) with knowledge level, confidence, missing concepts, and written feedback. |
+| **Crash-safe session recovery** | Answers are saved to PostgreSQL *before* calling Altron. If evaluation fails mid-interview, Altron keeps the answer for later evaluation and moves straight to the next question; interrupted steps also resume via `POST /interviews/{id}/resume`. |
+| **Dual reporting** | Candidate performance report and interview quality report (repetition & difficulty distribution). |
+| **Automatic model failover** | If one model fails or hits its rate/quota limit, Altron automatically shifts to the next available model in the fallback chain with cooldown tracking and transient backoff retries. |
+| **Multi-format documents** | Safe upload validation and parsing for PDF, DOCX, and TXT files. |
 
-| \*\*Role-specific questions\*\* | Questions are generated from your JD and syllabus using RAG, not from generic prompts. |
+## Automatic Model Failover
 
-| \*\*Adaptive difficulty\*\* | Strong answers raise the next question's difficulty, weak answers lower it. |
+Altron is designed to keep interviews running even when a Gemini model fails or exhausts its quota:
 
-| \*\*Structured evaluation\*\* | Every answer gets a score, knowledge level, confidence, missing concepts and written feedback. |
+- **Ordered model chain**: Requests try `GEMINI_MODEL`, then `GEMINI_FALLBACK_MODEL`, and then each model in `GEMINI_FALLBACK_MODELS` (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash` by default).
+- **Instant shift on failure or limit**:
+  - On **rate/quota limits (`429`)**, the exhausted model is placed in cooldown (`LLM_MODEL_COOLDOWN_SECONDS`) and Altron immediately shifts to the next healthy model (subsequent requests also start directly on the healthy model until cooldown expires).
+  - On **unavailable models (`404`)**, the model is disabled for the running process and Altron shifts immediately.
+  - On **transient server errors (`500`, `503`, `504`)** or unexpected failures, Altron retries briefly with backoff and then shifts automatically to the next model.
+- **Uninterrupted evaluation fallback**: If evaluation still cannot complete, the candidate's answered question is saved in PostgreSQL for later recovery (`POST /interviews/{id}/resume` or Candidate Report), and Altron continues immediately to the next question.
 
-| \*\*Never loses an answer\*\* | Answers are saved \*before\* the AI is called. If the AI service fails or the connection drops, the interview resumes exactly where it stopped. |
+## Architecture
 
-| \*\*Two reports\*\* | A candidate performance report, and an interview quality report that flags repeated questions and checks the difficulty spread. |
-
-| \*\*No repeated questions\*\* | Previously asked questions are passed to the model so it does not repeat them. |
-
-| \*\*Resilient AI calls\*\* | Automatic retries with backoff, then a fallback to a second Gemini model when the first is overloaded. |
-
-| \*\*Multi-format documents\*\* | PDF, DOCX and TXT uploads, processed automatically. |
-
-
-
-\## How it works
-
-
-
-```mermaid
-
-flowchart TD
-
-&#x20;   A\[HR uploads JD and syllabus] --> B\[Extract text and chunk]
-
-&#x20;   B --> C\[Embed with Sentence Transformers]
-
-&#x20;   C --> D\[(ChromaDB: one knowledge base per interview)]
-
-&#x20;   D --> E\[Retrieve relevant context]
-
-&#x20;   E --> F\[Gemini generates a question]
-
-&#x20;   F --> G\[Candidate answers]
-
-&#x20;   G --> H\[(Answer saved to PostgreSQL)]
-
-&#x20;   H --> I\[Gemini evaluates the answer]
-
-&#x20;   I --> J{Score}
-
-&#x20;   J -->|80 or above| K\[Harder next question]
-
-&#x20;   J -->|50 to 79| L\[Same difficulty]
-
-&#x20;   J -->|below 50| M\[Easier next question]
-
-&#x20;   K --> F
-
-&#x20;   L --> F
-
-&#x20;   M --> F
-
-&#x20;   I --> N\[Candidate and quality reports]
-
+```text
+Adaptive AI Interview Platform/
+├── backend/
+│   ├── main.py                  # FastAPI app factory, lifespan, middleware, error handlers
+│   ├── app.py                   # Backwards-compatible ASGI entrypoint
+│   ├── core/                    # Settings (Pydantic), structured logging, domain exceptions
+│   ├── db/                      # SQLAlchemy engine/session, ORM models, readiness check
+│   ├── schemas/                 # Pydantic v2 request/response contracts
+│   ├── repositories/            # Database queries with eager loading
+│   ├── services/                # LLM client, document parser, vector store, session & reports
+│   └── api/routes/              # Thin HTTP routers (/health, /interviews)
+├── frontend/
+│   ├── config.py                # Frontend environment settings
+│   ├── api_client.py            # Backend HTTP client wrapper
+│   ├── app.py                   # Streamlit UI (Altron interviewer & evaluator)
+│   └── Dockerfile
+├── tests/
+│   ├── unit/                    # Service-level unit tests (LLM, docs, eval, reports, state)
+│   └── integration/             # End-to-end FastAPI TestClient lifecycle tests
+├── Dockerfile
+├── docker-compose.yml
+├── pyproject.toml
+└── .env.example
 ```
 
+## Quick start (Local)
 
+**Requirements:** Python 3.11+, PostgreSQL, and a [Gemini API key](https://aistudio.google.com/apikey).
 
-The system does \*\*not\*\* retrain a model for each job description. The LLM already has the general knowledge, and the uploaded documents act as a temporary, role-specific knowledge base (Retrieval Augmented Generation).
+The backend and frontend use separate virtual environments to avoid package version conflicts.
 
-
-
-\### Session recovery
-
-
-
-Each submission follows a fixed order so nothing can be lost:
-
-
-
-1\. Save the answer to PostgreSQL.
-
-2\. Evaluate it with Gemini. If this fails, the answer stays saved with no evaluation, which means "pending".
-
-3\. Generate the next question. If this fails, the evaluation is already saved.
-
-4\. `POST /interviews/{id}/resume` finds the first unfinished step and completes it.
-
-
-
-Reports include every question that was asked. An answer that was saved but never evaluated is evaluated when the report is built, and anything still unavailable is listed with a status instead of being dropped.
-
-
-
-\## Tech stack
-
-
-
-| Layer | Technology |
-
-|---|---|
-
-| Backend | FastAPI, SQLAlchemy |
-
-| Database | PostgreSQL |
-
-| Vector store | ChromaDB |
-
-| Embeddings | Sentence Transformers (`all-MiniLM-L6-v2`) |
-
-| Document parsing | PyMuPDF, python-docx |
-
-| Chunking | LangChain text splitters |
-
-| LLM | Google Gemini API (with fallback model) |
-
-| Frontend | Streamlit |
-
-
-
-\## Quick start
-
-
-
-\*\*Requirements:\*\* Python 3.11 or newer, PostgreSQL, and a free \[Gemini API key](https://aistudio.google.com/apikey).
-
-
-
-The backend and frontend use \*\*separate virtual environments\*\* because their package versions conflict.
-
-
-
-\### 1. Clone and create the database
-
-
+### 1. Configure environment
 
 ```bash
-
-git clone https://github.com/YOUR\_USERNAME/Project-Altron.git
-
-cd Project-Altron
-
+cp .env.example .env
 ```
 
+Update `DATABASE_URL` and `GEMINI_API_KEY` in `.env`. Create an empty PostgreSQL database named `adaptive_ai_interview_platform` (tables are created automatically on startup when `AUTO_CREATE_TABLES=true`).
 
-
-Create an empty PostgreSQL database named `project\_altron`. Tables are created automatically on first start.
-
-
-
-\### 2. Configure
-
-
-
-Create a `.env` file in the project root:
-
-
-
-```env
-
-DATABASE\_URL=postgresql+psycopg2://postgres:YOUR\_PASSWORD@localhost:5432/project\_altron
-
-GEMINI\_API\_KEY=your\_gemini\_api\_key
-
-GEMINI\_FALLBACK\_MODEL=gemini-3.1-flash-lite
-
-```
-
-
-
-| Variable | Required | Purpose |
-
-|---|---|---|
-
-| `DATABASE\_URL` | Yes | PostgreSQL connection string |
-
-| `GEMINI\_API\_KEY` | Yes | Gemini API key |
-
-| `GEMINI\_MODEL` | No | Primary model (default `gemini-3.6-flash`) |
-
-| `GEMINI\_FALLBACK\_MODEL` | No | Backup model used when the primary is overloaded |
-
-
-
-\### 3. Run the backend
-
-
+### 2. Run the backend
 
 ```bash
-
 python -m venv venv
-
-venv\\Scripts\\activate          # macOS/Linux: source venv/bin/activate
-
+venv\Scripts\activate          # macOS/Linux: source venv/bin/activate
 python -m pip install -r requirements.txt
-
-python -m uvicorn backend.app:app --reload
-
+python -m uvicorn backend.main:app --reload
 ```
 
+- Interactive API docs: `http://127.0.0.1:8000/docs`
+- Health / Readiness probes: `GET /health` and `GET /health/ready`
 
-
-The first run downloads the embedding model, which can take a minute.
-
-Interactive API docs: http://127.0.0.1:8000/docs
-
-
-
-\### 4. Run the frontend
-
-
+### 3. Run the frontend
 
 In a second terminal:
 
-
-
 ```bash
-
-python -m venv venv\_frontend
-
-venv\_frontend\\Scripts\\activate  # macOS/Linux: source venv\_frontend/bin/activate
-
+python -m venv venv_frontend
+venv_frontend\Scripts\activate  # macOS/Linux: source venv_frontend/bin/activate
 python -m pip install -r frontend/requirements.txt
-
 python -m streamlit run frontend/app.py
-
 ```
 
+App URL: `http://localhost:8501`
 
+## Quick start (Docker Compose)
 
-App: http://localhost:8501
+```bash
+cp .env.example .env
+# Set GEMINI_API_KEY (or LLM_PROVIDER=bedrock + AWS credentials) in .env
+docker compose up --build
+```
 
+## Deploying on AWS with Amazon Bedrock
 
+Altron supports **Amazon Bedrock** natively via the Bedrock Runtime **Converse API** (`boto3`), with automatic multi-model failover across Bedrock foundation models (Amazon Nova, Anthropic Claude, Meta Llama).
 
-\### 5. Try it
+1. **Enable Bedrock model access** in the AWS Bedrock console for your target region (e.g., `us-east-1`):
+   - `us.amazon.nova-pro-v1:0` (primary)
+   - `us.amazon.nova-lite-v1:0`, `us.anthropic.claude-3-5-haiku-20241022-v1:0`, `us.meta.llama3-3-70b-instruct-v1:0` (fallbacks)
+2. **Attach IAM permissions** using [deploy/aws/iam-bedrock-policy.json](deploy/aws/iam-bedrock-policy.json) to your ECS Task Role or App Runner Instance Role (no static AWS keys needed in production).
+3. **Configure environment** using [.env.bedrock.example](.env.bedrock.example) (`LLM_PROVIDER=bedrock`, `AWS_REGION`, `BEDROCK_MODEL_ID`, `BEDROCK_FALLBACK_MODELS`, and an Amazon RDS PostgreSQL `DATABASE_URL`).
+4. **Deploy**:
+   - **AWS App Runner (backend)**: configure using [deploy/aws/apprunner.yaml](deploy/aws/apprunner.yaml).
+   - **AWS ECS Fargate (backend + frontend)**: push images built from [Dockerfile](Dockerfile) and [frontend/Dockerfile](frontend/Dockerfile) to Amazon ECR and deploy with [deploy/aws/ecs-task-definition.json](deploy/aws/ecs-task-definition.json).
+   - Verify with `GET /health` (`"llm_provider": "bedrock"`) and `GET /health/ready` (`"database": "connected"`).
 
+## Configuration
 
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROJECT_NAME` | `Adaptive AI Interview Platform` | Display name of the platform |
+| `BOT_NAME` | `Altron` | Name of the AI interviewer and evaluator bot |
+| `LLM_PROVIDER` | `auto` | `bedrock`, `gemini`, or `auto` (`gemini` if `GEMINI_API_KEY` set, else `bedrock`) |
+| `DATABASE_URL` | `postgresql+psycopg2://postgres:postgres@localhost:5432/adaptive_ai_interview_platform` | PostgreSQL connection string |
+| `GEMINI_API_KEY` | `""` | Google Gemini API key (when using `gemini` or `auto`) |
+| `GEMINI_MODEL` | `gemini-3.6-flash` | Primary Gemini model |
+| `GEMINI_FALLBACK_MODEL` | `""` | First Gemini backup model used on limit/error |
+| `GEMINI_FALLBACK_MODELS` | `gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash` | Ordered Gemini fallback model chain |
+| `AWS_REGION` | `us-east-1` | AWS region for Amazon Bedrock Runtime |
+| `BEDROCK_MODEL_ID` | `us.amazon.nova-pro-v1:0` | Primary Amazon Bedrock model or inference profile ID |
+| `BEDROCK_FALLBACK_MODELS` | `us.amazon.nova-lite-v1:0,us.anthropic.claude-3-5-haiku-20241022-v1:0,us.meta.llama3-3-70b-instruct-v1:0` | Ordered Amazon Bedrock fallback model chain |
+| `BEDROCK_MAX_TOKENS` | `2048` | Max output tokens for Bedrock Converse requests |
+| `BEDROCK_TEMPERATURE` | `0.3` | Sampling temperature for Bedrock Converse requests |
+| `LLM_MAX_RETRIES` | `2` | Retry attempts per model on transient 5xx errors |
+| `LLM_MODEL_COOLDOWN_SECONDS` | `60` | Cooldown window for a rate-limited/exhausted model |
+| `MAX_UPLOAD_SIZE_MB` | `10` | Maximum allowed size per uploaded file |
+| `CORS_ORIGINS` | `http://localhost:8501,http://127.0.0.1:8501` | Allowed frontend origins |
+| `LOG_LEVEL` | `INFO` | Logging verbosity |
+| `LOG_FORMAT` | `console` | `console` or `json` |
+| `BACKEND_URL` | `http://127.0.0.1:8000` | Backend base URL used by Streamlit frontend |
 
-1\. Create an interview in the sidebar.
-
-2\. Upload a JD, syllabus or any study material (PDF, DOCX or TXT).
-
-3\. Enter a starting topic and start the interview.
-
-4\. Answer the questions and watch the difficulty adapt.
-
-5\. Open the candidate and quality reports.
-
-
-
-\## API overview
-
-
+## API overview
 
 | Method | Endpoint | Description |
-
 |---|---|---|
+| `GET` | `/health` | Liveness check |
+| `GET` | `/health/ready` | Database readiness check |
+| `POST` | `/interviews/` | Create an interview |
+| `GET` | `/interviews/` | List interviews (paginated) |
+| `GET` | `/interviews/{id}` | Get interview details |
+| `POST` | `/interviews/{id}/upload` | Upload JD and/or syllabus (PDF, DOCX, TXT) |
+| `GET` | `/interviews/{id}/search` | Query interview RAG knowledge base |
+| `POST` | `/interviews/{id}/generate-questions` | Ad-hoc question generation |
+| `POST` | `/interviews/{id}/start` | Generate first beginner question and start interview |
+| `POST` | `/interviews/{id}/submit-answer` | Persist answer, evaluate, and generate next question |
+| `POST` | `/interviews/{id}/resume` | Recover interrupted evaluation or question generation |
+| `GET` | `/interviews/{id}/state` | Read current interview state and history |
+| `GET` | `/interviews/{id}/report/candidate` | Generate candidate performance report |
+| `GET` | `/interviews/{id}/report/quality` | Generate interview quality report |
 
-| `POST` |
+## Running tests
 
+```bash
+venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+## Limitations
+
+- **No authentication or RBAC**: Interviews are accessed by `interview_id` without user accounts, JWT auth, or separate HR/candidate permissions; deploy behind an authenticated gateway or add auth before exposing publicly.
+- **Text-only interviews (no voice, video, or code sandbox)**: Candidates answer in text only; there is no audio/video streaming, proctoring, or live code execution environment.
+- **No server-side timer enforcement**: `duration_minutes` is stored as interview metadata, but sessions are not automatically locked or submitted when time expires.
+- **Local disk storage for uploads & ChromaDB**: Uploaded documents (`documents/`) and vector embeddings (`vector_store/`) are persisted locally; multi-replica cloud deployments require shared storage (e.g., Amazon EFS) or migrating to S3 and a hosted vector database.
+- **Per-process model cooldowns & no DB migrations**: Rate-limit cooldown state is stored in memory per worker process, and tables are created via SQLAlchemy `create_all()` rather than versioned Alembic migrations.
+- **No OCR for scanned PDFs**: Document parsing extracts embedded text from PDF, DOCX, and TXT files only; image-only/scanned PDFs produce empty text.
+- **Synchronous LLM calls & lexical deduplication**: Answer evaluation and question generation run synchronously during HTTP requests, and cross-interview duplicate filtering uses normalized string/token similarity rather than semantic embedding matching.

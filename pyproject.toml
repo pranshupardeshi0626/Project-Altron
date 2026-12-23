@@ -1,0 +1,20 @@
+[project]
+name = "adaptive-ai-interview-platform"
+version = "1.0.0"
+description = "Adaptive AI Interview Platform powered by Altron — RAG-driven interviewing, evaluation, and session recovery."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["venv", "venv_frontend", "vector_store", "documents"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]

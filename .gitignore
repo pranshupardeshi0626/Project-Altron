@@ -1,19 +1,36 @@
-# Secrets
+# Secrets & local env
 .env
 
 # Virtual environments
 venv/
 venv_frontend/
+.venv/
 
-# Python cache
+# Python cache & build artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+dist/
+build/
 
-# Generated data (rebuilt at runtime)
+# Test, lint & type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated runtime data
 vector_store/
 documents/*
 !documents/.gitkeep
 
 # Editor / notebook clutter
 .vscode/
+.idea/
 .ipynb_checkpoints/
