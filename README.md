@@ -134,6 +134,19 @@ Altron supports **Amazon Bedrock** natively via the Bedrock Runtime **Converse A
    - **AWS ECS Fargate (backend + frontend)**: push images built from [Dockerfile](Dockerfile) and [frontend/Dockerfile](frontend/Dockerfile) to Amazon ECR and deploy with [deploy/aws/ecs-task-definition.json](deploy/aws/ecs-task-definition.json).
    - Verify with `GET /health` (`"llm_provider": "bedrock"`) and `GET /health/ready` (`"database": "connected"`).
 
+## Cloud Deployment (AWS)
+
+The `adaptive-ai-interview-api` backend has been built, containerized, and verified in AWS using the following production-style setup:
+
+- **Compute / Hosting:** Containerized FastAPI backend deployed on **AWS ECS Fargate** (Region: `ap-southeast-2`, Cluster: `altron-cluster`, Service: `altron-api-task-service`, Task/Container: `altron-api-task`), exposed on port `8000` (Swagger UI verified at `http://<PUBLIC_IP>:8000/docs`).
+- **Database:** Originally attempted on **AWS Aurora PostgreSQL Serverless v2** (`database-1`), then migrated to **Neon PostgreSQL (Free Tier)** using `postgresql+psycopg2://...?sslmode=require&channel_binding=require`.
+- **Secrets & Security:** Database connection URI stored in **AWS Secrets Manager** under `adaptive-ai-interview/database-url`. Runtime access to **Amazon Bedrock** requires `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the ECS **Task Role** (separate from the ECS **Task Execution Role** used to pull images from ECR and read Secrets Manager).
+- **AI Inference:** The FastAPI application runs on **ECS Fargate** and calls **Amazon Bedrock** over the Runtime API for question generation and answer evaluation (the app itself is hosted on ECS Fargate, *not* on Bedrock).
+- **Verification Completed:**
+  - `GET /health` returned `200 OK`
+  - `POST /interviews/` returned `201 Created` (persisted to Neon PostgreSQL)
+- **Current Cost-Saving State:** ECS service `altron-api-task-service` is scaled to `Desired tasks: 0` (paused) and the unused Aurora RDS cluster (`database-1` and `database-1-instance-1`) has been deleted to preserve Free Plan credits.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -184,7 +197,25 @@ Altron supports **Amazon Bedrock** natively via the Bedrock Runtime **Converse A
 venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## Limitations
+## Known Limitations & Architecture Decisions
+
+### AWS Infrastructure & Free-Tier Trade-offs
+
+1. **AWS Free Plan / "Hello World" Project Constraints:**
+   - The AWS account runs on the simplified Free Plan (`Hello World` project), with CloudShell showing prolonged `"account verification in progress"`.
+   - Upgrading/activating advanced features removes Free Plan spend limits irreversibly, so the account was kept on the Free Plan.
+   - As a result, the pre-configured Aurora Serverless v2 cluster (`database-1`) enforced **IAM database authentication** with an **Internet access gateway** (`No VPC configured`), and the **Database authentication / Credentials management** settings were locked/greyed out in the RDS console.
+2. **Database Migration (Aurora → Neon Postgres):**
+   - To keep the project 100% free-tier compatible with standard password authentication (`psycopg2` + SQLAlchemy), the database was migrated to **Neon PostgreSQL (Free Tier)** and the old Aurora cluster (`database-1` / `database-1-instance-1`) was deleted.
+   - SQLAlchemy requires the `postgresql+psycopg2://` driver prefix (Neon provides `postgresql://` by default, so the secret uses `postgresql+psycopg2://...?sslmode=require&channel_binding=require`).
+3. **Ephemeral Public IP & Port `8000`:**
+   - Accessing the API requires explicitly specifying port `:8000` (e.g., `http://<PUBLIC_IP>:8000/docs`) and ensuring inbound Custom TCP port `8000` is open in security group `altron-api-sg` (`0.0.0.0/0`).
+   - Because there is no Application Load Balancer or custom domain attached, the task's public IP changes whenever `altron-api-task-service` is scaled back up from `0` to `1`.
+4. **Manual Scale-to-Zero for Credit Preservation:**
+   - To avoid burning Free Plan credits on 24/7 Fargate compute, `Desired tasks` is kept at `0` when not actively demoing.
+   - **Cost breakdown while paused:** AWS Secrets Manager incurs a small nominal fee (~$0.40/month) while kept active so `adaptive-ai-interview/database-url` does not need to be recreated; Neon PostgreSQL scales to zero automatically at $0; Amazon Bedrock is pay-per-request ($0 when idle).
+
+### Application Limitations
 
 - **No authentication or RBAC**: Interviews are accessed by `interview_id` without user accounts, JWT auth, or separate HR/candidate permissions; deploy behind an authenticated gateway or add auth before exposing publicly.
 - **Text-only interviews (no voice, video, or code sandbox)**: Candidates answer in text only; there is no audio/video streaming, proctoring, or live code execution environment.
