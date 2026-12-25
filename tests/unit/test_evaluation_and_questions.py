@@ -96,6 +96,30 @@ class TestEvaluationAndQuestions(unittest.TestCase):
             "Give an example of using PCA on tabular features.",
         )
 
+    @patch("backend.services.vector_store.query_knowledge_base", return_value=["PCA context"])
+    @patch("backend.services.llm_client.call_llm")
+    def test_evaluate_answer_normalizes_fallback_model_quirks(self, mock_call, _mock_rag) -> None:
+        # Simulate a fallback model returning string score, list missing_concepts, and stale next_difficulty
+        mock_call.return_value = (
+            '{"score": "85/100", "knowledge_level": "Intermediate", '
+            '"confidence": "HIGH", "missing_concepts": ["eigenvectors", "variance"], '
+            '"feedback": "Solid answer.", "next_difficulty": "beginner"}'
+        )
+        res = evaluation_service.evaluate_answer(1, "What is PCA?", "Projects onto PCs.", "beginner")
+        self.assertEqual(res["score"], 85.0)
+        self.assertEqual(res["missing_concepts"], "eigenvectors, variance")
+        self.assertEqual(res["next_difficulty"], "intermediate")
+
+    @patch("backend.services.vector_store.query_knowledge_base", return_value=["SQL context"])
+    @patch("backend.services.llm_client.call_llm")
+    def test_generate_questions_unwraps_object_wrapped_list(self, mock_call, _mock_rag) -> None:
+        mock_call.return_value = (
+            '{"questions": [{"question": "What is a CTE?", "topic": "SQL", "difficulty": "intermediate"}]}'
+        )
+        questions = question_service.generate_questions(1, "SQL", "intermediate", num_questions=1)
+        self.assertEqual(len(questions), 1)
+        self.assertEqual(questions[0]["question"], "What is a CTE?")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -201,6 +201,12 @@ Rules:
             )
             return [], raw_text
 
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("questions"), list):
+                parsed = parsed["questions"]
+            elif "question" in parsed:
+                parsed = [parsed]
+
         if not isinstance(parsed, list) or not parsed:
             return [], raw_text
 

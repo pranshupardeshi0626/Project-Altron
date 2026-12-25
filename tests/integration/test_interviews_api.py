@@ -1,7 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -9,12 +9,14 @@ from backend.core.config import settings
 from backend.core.exceptions import AIServiceUnavailableError
 from backend.db.session import get_db
 from backend.main import create_app
-from backend.services import vector_store
+from backend.services import llm_client, vector_store
 from tests.helpers import create_test_session_factory, override_get_db
 
 
 class TestInterviewsApiIntegration(unittest.TestCase):
     def setUp(self) -> None:
+        llm_client.reset_client()
+        llm_client.reset_model_state()
         self.engine, self.SessionLocal = create_test_session_factory()
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.orig_upload_dir = settings.UPLOAD_DIR
@@ -36,6 +38,8 @@ class TestInterviewsApiIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self.app.dependency_overrides.clear()
         vector_store.reset_chroma_client()
+        llm_client.reset_client()
+        llm_client.reset_model_state()
         settings.UPLOAD_DIR = self.orig_upload_dir
         settings.CHROMA_PATH = self.orig_chroma_path
         settings.AUTO_CREATE_TABLES = self.orig_auto_create
@@ -336,6 +340,100 @@ class TestInterviewsApiIntegration(unittest.TestCase):
             "Why do we scale features before applying PCA?",
         )
         self.assertNotEqual(q1_student1["question_text"], q1_student2["question_text"])
+
+    @patch("backend.services.llm_client.time.sleep", return_value=None)
+    def test_mid_session_bedrock_fallback_preserves_history_and_recovers(
+        self, _mock_sleep: MagicMock
+    ) -> None:
+        class _BedrockErr(Exception):
+            def __init__(self, code: str, status: int) -> None:
+                super().__init__(code)
+                self.response = {
+                    "Error": {"Code": code, "Message": code},
+                    "ResponseMetadata": {"HTTPStatusCode": status},
+                }
+
+        def _bedrock_msg(text: str) -> dict:
+            return {"output": {"message": {"content": [{"text": text}]}}}
+
+        mock_bedrock = MagicMock()
+        # 1. Start Q1 succeeds on primary
+        # 2. Submit Q1 eval: primary hits 429 -> fallback evaluates Q1 (score 88)
+        # 3. Submit Q1 next_question: skipped primary due to cooldown -> fallback generates Q2
+        # 4. Submit Q2 eval: fallback hits 503 x2, primary (cooldown-last-resort) hits 429 -> all fail
+        # 5. Resume Q2: fallback recovers and completes evaluation
+        mock_bedrock.converse.side_effect = [
+            _bedrock_msg('[{"question": "What is PCA?", "topic": "PCA", "difficulty": "beginner"}]'),
+            _BedrockErr("ThrottlingException", 429),
+            _bedrock_msg(
+                '{"score": 88, "knowledge_level": "intermediate", "confidence": "high", '
+                '"missing_concepts": "none", "feedback": "Clear explanation.", "next_difficulty": "intermediate"}'
+            ),
+            _bedrock_msg(
+                '[{"question": "How does feature scaling impact PCA?", "topic": "PCA", "difficulty": "intermediate"}]'
+            ),
+            _BedrockErr("ServiceUnavailableException", 503),
+            _BedrockErr("ServiceUnavailableException", 503),
+            _BedrockErr("ThrottlingException", 429),
+            _bedrock_msg(
+                '{"score": 91, "knowledge_level": "advanced", "confidence": "high", '
+                '"missing_concepts": "none", "feedback": "Great answer.", "next_difficulty": "advanced"}'
+            ),
+        ]
+
+        with (
+            patch("backend.services.vector_store.query_knowledge_base", return_value=["PCA context"]),
+            patch("backend.services.llm_client.get_bedrock_client", return_value=mock_bedrock),
+            patch.object(settings, "LLM_PROVIDER", "bedrock"),
+            patch.object(settings, "BEDROCK_MODEL_ID", "model-primary"),
+            patch.object(settings, "BEDROCK_FALLBACK_MODELS", ["model-fallback"]),
+            patch.object(settings, "LLM_MAX_RETRIES", 2),
+            patch.object(settings, "LLM_MODEL_COOLDOWN_SECONDS", 60),
+        ):
+            iid = self.client.post(
+                "/interviews/",
+                json={
+                    "title": "ML Interview",
+                    "role": "ML Engineer",
+                    "experience_level": "Mid",
+                    "duration_minutes": 30,
+                    "total_questions": 2,
+                },
+            ).json()["interview_id"]
+
+            q1 = self.client.post(f"/interviews/{iid}/start", params={"topic": "PCA"}).json()
+            self.assertEqual(q1["question_text"], "What is PCA?")
+
+            # Submit Q1: primary throttles, fallback evaluates and generates Q2
+            sub1 = self.client.post(
+                f"/interviews/{iid}/submit-answer",
+                json={"question_id": q1["question_id"], "answer_text": "Dimensionality reduction."},
+            ).json()
+            self.assertEqual(sub1["status"], "ok")
+            self.assertEqual(sub1["evaluation"]["score"], 88.0)
+            self.assertEqual(sub1["next_question"]["difficulty"], "intermediate")
+
+            # Verify Q2 prompt received Q1 in avoid list and score context even after model switch
+            q2_prompt = mock_bedrock.converse.call_args_list[3].kwargs["messages"][0]["content"][0]["text"]
+            self.assertIn("What is PCA?", q2_prompt)
+            self.assertIn("88.0/100", q2_prompt)
+
+            # Submit Q2: all models fail -> answer preserved, graceful pending state
+            sub2 = self.client.post(
+                f"/interviews/{iid}/submit-answer",
+                json={"question_id": sub1["next_question"]["question_id"], "answer_text": "Scaling prevents large-magnitude features from dominating."},
+            ).json()
+            self.assertEqual(sub2["status"], "saved_pending_evaluation")
+
+            state_before_resume = self.client.get(f"/interviews/{iid}/state").json()
+            self.assertEqual(state_before_resume["status"], "pending_evaluation")
+            self.assertEqual(len(state_before_resume["history"]), 2)
+            self.assertIsNone(state_before_resume["history"][1]["evaluation"])
+
+            # Resume completes evaluation cleanly
+            resumed = self.client.post(f"/interviews/{iid}/resume").json()
+            self.assertEqual(resumed["status"], "complete")
+            self.assertEqual(resumed["history"][1]["evaluation"]["score"], 91.0)
 
 
 if __name__ == "__main__":

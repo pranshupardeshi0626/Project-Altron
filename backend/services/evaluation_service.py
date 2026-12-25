@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 from backend.core.config import settings
 from backend.services import llm_client, vector_store
@@ -9,6 +10,7 @@ logger = logging.getLogger(__name__)
 _DIFFICULTY_ORDER = ("beginner", "intermediate", "advanced")
 _VALID_LEVELS = set(_DIFFICULTY_ORDER)
 _VALID_CONFIDENCE = {"low", "medium", "high"}
+_LEADING_NUMBER_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)")
 
 
 def compute_next_difficulty(score: float, current_difficulty: str) -> str:
@@ -26,11 +28,24 @@ def compute_next_difficulty(score: float, current_difficulty: str) -> str:
 
 
 def _clamp_score(raw_score: object) -> float:
-    try:
-        numeric = float(raw_score)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        numeric = float(raw_score)
+    elif isinstance(raw_score, str):
+        match = _LEADING_NUMBER_RE.match(raw_score)
+        if not match:
+            return 50.0
+        numeric = float(match.group(1))
+    else:
         return 50.0
     return max(0.0, min(100.0, numeric))
+
+
+def _normalize_missing_concepts(raw_missing: object) -> str:
+    if isinstance(raw_missing, list):
+        cleaned = [str(item).strip() for item in raw_missing if str(item).strip()]
+        return ", ".join(cleaned) if cleaned else "none"
+    text = str(raw_missing or "").strip()
+    return text or "none"
 
 
 def evaluate_answer(
@@ -107,15 +122,15 @@ Rules for next_difficulty:
     if confidence not in _VALID_CONFIDENCE:
         confidence = "medium"
 
-    next_difficulty = str(parsed.get("next_difficulty") or "").strip().lower()
-    if next_difficulty not in _VALID_LEVELS:
-        next_difficulty = compute_next_difficulty(score, current_difficulty)
+    # Always derive next_difficulty deterministically from the score rules so fallback models
+    # stay 100% consistent with adaptive difficulty transitions.
+    next_difficulty = compute_next_difficulty(score, current_difficulty)
 
     return {
         "score": score,
         "knowledge_level": knowledge_level,
         "confidence": confidence,
-        "missing_concepts": str(parsed.get("missing_concepts") or "none"),
+        "missing_concepts": _normalize_missing_concepts(parsed.get("missing_concepts")),
         "feedback": str(parsed.get("feedback") or ""),
         "next_difficulty": next_difficulty,
     }

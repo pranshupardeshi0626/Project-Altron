@@ -150,6 +150,68 @@ class TestBedrockClient(unittest.TestCase):
 
         self.assertEqual(mock_bedrock.converse.call_count, 1)
 
+    def test_bedrock_primary_succeeds_without_fallback(self) -> None:
+        mock_bedrock = MagicMock()
+        mock_bedrock.converse.return_value = {
+            "output": {"message": {"content": [{"text": "primary bedrock ok"}]}}
+        }
+
+        with (
+            patch("backend.services.llm_client.get_bedrock_client", return_value=mock_bedrock),
+            patch.object(llm_client.settings, "BEDROCK_MODEL_ID", "bedrock-primary"),
+            patch.object(llm_client.settings, "BEDROCK_FALLBACK_MODELS", ["bedrock-secondary"]),
+        ):
+            result = llm_client.call_bedrock("prompt")
+
+        self.assertEqual(result, "primary bedrock ok")
+        self.assertEqual(mock_bedrock.converse.call_count, 1)
+        self.assertEqual(mock_bedrock.converse.call_args.kwargs["modelId"], "bedrock-primary")
+
+    def test_bedrock_cooldown_restores_primary_after_expiry_and_logs_transition(self) -> None:
+        mock_bedrock = MagicMock()
+        mock_bedrock.converse.side_effect = [
+            FakeClientError("ThrottlingException", http_status=429, message="Rate exceeded"),
+            {"output": {"message": {"content": [{"text": "fallback ok"}]}}},
+            {"output": {"message": {"content": [{"text": "primary restored"}]}}},
+        ]
+
+        clock = {"now": 500.0}
+        with (
+            patch("backend.services.llm_client.time.monotonic", side_effect=lambda: clock["now"]),
+            patch("backend.services.llm_client.get_bedrock_client", return_value=mock_bedrock),
+            patch.object(llm_client.settings, "BEDROCK_MODEL_ID", "bedrock-primary"),
+            patch.object(llm_client.settings, "BEDROCK_FALLBACK_MODELS", ["bedrock-secondary"]),
+            patch.object(llm_client.settings, "LLM_MODEL_COOLDOWN_SECONDS", 60),
+            self.assertLogs("backend.services.llm_client", level="INFO") as cm,
+        ):
+            self.assertEqual(llm_client.call_bedrock("p1"), "fallback ok")
+            clock["now"] = 561.0
+            self.assertEqual(llm_client.call_bedrock("p2"), "primary restored")
+
+        called_models = [c.kwargs["modelId"] for c in mock_bedrock.converse.call_args_list]
+        self.assertEqual(called_models, ["bedrock-primary", "bedrock-secondary", "bedrock-primary"])
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("ThrottlingException", joined_logs)
+        self.assertIn("Bedrock fallback succeeded using model 'bedrock-secondary'", joined_logs)
+
+    @patch("backend.services.llm_client.time.sleep", return_value=None)
+    def test_bedrock_all_models_fail_raises_ai_unavailable(self, _mock_sleep: MagicMock) -> None:
+        mock_bedrock = MagicMock()
+        mock_bedrock.converse.side_effect = [
+            FakeClientError("ThrottlingException", http_status=429),
+            FakeClientError("ServiceUnavailableException", http_status=503),
+            FakeClientError("ServiceUnavailableException", http_status=503),
+        ]
+
+        with (
+            patch("backend.services.llm_client.get_bedrock_client", return_value=mock_bedrock),
+            patch.object(llm_client.settings, "BEDROCK_MODEL_ID", "bedrock-primary"),
+            patch.object(llm_client.settings, "BEDROCK_FALLBACK_MODELS", ["bedrock-secondary"]),
+            patch.object(llm_client.settings, "LLM_MAX_RETRIES", 2),
+        ):
+            with self.assertRaises(AIServiceUnavailableError):
+                llm_client.call_bedrock("prompt")
+
 
 if __name__ == "__main__":
     unittest.main()

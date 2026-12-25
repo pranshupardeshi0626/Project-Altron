@@ -160,19 +160,36 @@ def call_gemini(prompt: str, *, temperature: float | None = None) -> str:
     Call Google Gemini with automatic multi-model failover and cooldown rotation.
     """
     client = get_client()
-    models_to_try = get_candidate_models()
+    configured_models = settings.get_gemini_models()
+    models_to_try = _rank_candidates(configured_models)
     if not models_to_try:
         raise AIServiceUnavailableError("No Gemini models are currently available.")
 
+    primary_model = configured_models[0] if configured_models else models_to_try[0]
+    failed_models: list[str] = []
+    max_retries = max(1, settings.LLM_MAX_RETRIES)
     last_error: Exception | None = None
+
     for model_name in models_to_try:
-        for attempt in range(max(1, settings.LLM_MAX_RETRIES)):
+        for attempt in range(max_retries):
             try:
                 kwargs: dict[str, Any] = {"model": model_name, "contents": prompt}
                 if temperature is not None:
                     kwargs["config"] = {"temperature": temperature}
                 response = client.models.generate_content(**kwargs)
                 _clear_model_cooldown(model_name)
+                if failed_models:
+                    logger.info(
+                        "Gemini fallback succeeded using model '%s' after failures on: %s",
+                        model_name,
+                        ", ".join(failed_models),
+                    )
+                elif model_name != primary_model:
+                    logger.info(
+                        "Gemini routed directly to active fallback model '%s' (primary '%s' unavailable/in cooldown)",
+                        model_name,
+                        primary_model,
+                    )
                 return (response.text or "").strip()
             except genai_errors.APIError as exc:
                 last_error = exc
@@ -180,10 +197,11 @@ def call_gemini(prompt: str, *, temperature: float | None = None) -> str:
 
                 if code == 404:
                     logger.warning(
-                        "Gemini model '%s' returned 404; disabling and shifting to next model",
+                        "Gemini model '%s' returned 404 (not found); disabling and shifting to next model",
                         model_name,
                     )
                     _mark_model_disabled(model_name)
+                    failed_models.append(f"{model_name}(404)")
                     break
 
                 if _is_limit_error(code, exc):
@@ -194,27 +212,35 @@ def call_gemini(prompt: str, *, temperature: float | None = None) -> str:
                         settings.LLM_MODEL_COOLDOWN_SECONDS,
                     )
                     _mark_model_cooldown(model_name, settings.LLM_MODEL_COOLDOWN_SECONDS)
+                    failed_models.append(f"{model_name}({code or 'limit'})")
                     break
 
                 if code not in TRANSIENT_RETRY_CODES:
-                    logger.error("Non-retryable Gemini API error (%s): %s", code, exc)
+                    logger.error("Non-retryable Gemini API error (%s) on '%s': %s", code, model_name, exc)
                     raise AIServiceUnavailableError(
                         f"AI service rejected the request (status {code})."
                     ) from exc
 
-                wait_seconds = min(2 ** attempt, 4) + random.random()
-                logger.warning(
-                    "Transient Gemini error (%s) on model '%s' (attempt %d/%d); retrying in %.2fs",
-                    code,
-                    model_name,
-                    attempt + 1,
-                    settings.LLM_MAX_RETRIES,
-                    wait_seconds,
-                )
-                if attempt + 1 < settings.LLM_MAX_RETRIES:
+                if attempt + 1 < max_retries:
+                    wait_seconds = min(2 ** attempt, 4) + random.random()
+                    logger.warning(
+                        "Transient Gemini error (%s) on model '%s' (attempt %d/%d); retrying in %.2fs",
+                        code,
+                        model_name,
+                        attempt + 1,
+                        max_retries,
+                        wait_seconds,
+                    )
                     time.sleep(wait_seconds)
                 else:
+                    logger.warning(
+                        "Transient Gemini error (%s) on model '%s' exhausted %d attempts; putting in 15s cooldown and shifting to next model",
+                        code,
+                        model_name,
+                        max_retries,
+                    )
                     _mark_model_cooldown(model_name, 15)
+                    failed_models.append(f"{model_name}({code})")
             except Exception as exc:
                 last_error = exc
                 logger.exception(
@@ -222,6 +248,7 @@ def call_gemini(prompt: str, *, temperature: float | None = None) -> str:
                     model_name,
                 )
                 _mark_model_cooldown(model_name, 15)
+                failed_models.append(f"{model_name}({type(exc).__name__})")
                 break
 
     raise AIServiceUnavailableError(
@@ -246,14 +273,19 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
     Call Amazon Bedrock Converse API with automatic multi-model failover and cooldown rotation.
     """
     client = get_bedrock_client()
-    models_to_try = get_bedrock_candidate_models()
+    configured_models = settings.get_bedrock_models()
+    models_to_try = _rank_candidates(configured_models)
     if not models_to_try:
         raise AIServiceUnavailableError("No Amazon Bedrock models are currently available.")
 
+    primary_model = configured_models[0] if configured_models else models_to_try[0]
+    failed_models: list[str] = []
+    max_retries = max(1, settings.LLM_MAX_RETRIES)
     effective_temp = settings.BEDROCK_TEMPERATURE if temperature is None else temperature
     last_error: Exception | None = None
+
     for model_id in models_to_try:
-        for attempt in range(max(1, settings.LLM_MAX_RETRIES)):
+        for attempt in range(max_retries):
             try:
                 response = client.converse(
                     modelId=model_id,
@@ -264,6 +296,18 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
                     },
                 )
                 _clear_model_cooldown(model_id)
+                if failed_models:
+                    logger.info(
+                        "Bedrock fallback succeeded using model '%s' after failures on: %s",
+                        model_id,
+                        ", ".join(failed_models),
+                    )
+                elif model_id != primary_model:
+                    logger.info(
+                        "Bedrock routed directly to active fallback model '%s' (primary '%s' unavailable/in cooldown)",
+                        model_id,
+                        primary_model,
+                    )
                 return _extract_bedrock_text(response)
             except Exception as exc:
                 last_error = exc
@@ -286,6 +330,7 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
                         error_code,
                     )
                     _mark_model_disabled(model_id)
+                    failed_models.append(f"{model_id}({error_code})")
                     break
 
                 if error_code in _BEDROCK_LIMIT_CODES or http_status == 429:
@@ -296,6 +341,7 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
                         settings.LLM_MODEL_COOLDOWN_SECONDS,
                     )
                     _mark_model_cooldown(model_id, settings.LLM_MODEL_COOLDOWN_SECONDS)
+                    failed_models.append(f"{model_id}({error_code})")
                     break
 
                 is_transient = (
@@ -303,23 +349,30 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
                     or http_status in TRANSIENT_RETRY_CODES
                 )
                 if is_transient:
-                    wait_seconds = min(2 ** attempt, 4) + random.random()
-                    logger.warning(
-                        "Transient Bedrock error (%s) on model '%s' (attempt %d/%d); retrying in %.2fs",
-                        error_code,
-                        model_id,
-                        attempt + 1,
-                        settings.LLM_MAX_RETRIES,
-                        wait_seconds,
-                    )
-                    if attempt + 1 < settings.LLM_MAX_RETRIES:
+                    if attempt + 1 < max_retries:
+                        wait_seconds = min(2 ** attempt, 4) + random.random()
+                        logger.warning(
+                            "Transient Bedrock error (%s) on model '%s' (attempt %d/%d); retrying in %.2fs",
+                            error_code,
+                            model_id,
+                            attempt + 1,
+                            max_retries,
+                            wait_seconds,
+                        )
                         time.sleep(wait_seconds)
                     else:
+                        logger.warning(
+                            "Transient Bedrock error (%s) on model '%s' exhausted %d attempts; putting in 15s cooldown and shifting to next model",
+                            error_code,
+                            model_id,
+                            max_retries,
+                        )
                         _mark_model_cooldown(model_id, 15)
+                        failed_models.append(f"{model_id}({error_code})")
                     continue
 
                 if err_response:
-                    logger.error("Non-retryable Bedrock error (%s): %s", error_code, exc)
+                    logger.error("Non-retryable Bedrock error (%s) on '%s': %s", error_code, model_id, exc)
                     raise AIServiceUnavailableError(
                         f"Amazon Bedrock rejected the request ({error_code})."
                     ) from exc
@@ -329,6 +382,7 @@ def call_bedrock(prompt: str, *, temperature: float | None = None) -> str:
                     model_id,
                 )
                 _mark_model_cooldown(model_id, 15)
+                failed_models.append(f"{model_id}({exc_name})")
                 break
 
     raise AIServiceUnavailableError(
